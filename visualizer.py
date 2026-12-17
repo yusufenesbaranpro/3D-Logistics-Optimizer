@@ -1,5 +1,4 @@
 import plotly.graph_objects as go
-import numpy as np
 from typing import List
 from packer import Bin, Item
 

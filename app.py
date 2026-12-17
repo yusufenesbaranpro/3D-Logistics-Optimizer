@@ -1,11 +1,11 @@
 import streamlit as st
 import pandas as pd
 import json
+import math
 import xml.etree.ElementTree as ET
-from io import BytesIO, StringIO
+from io import StringIO
 from packer import Item, Bin, Packer
 from visualizer import visualize_bin
-import plotly.graph_objects as go
 
 # Set page config
 st.set_page_config(layout="wide", page_title="3D Logistics Optimizer", page_icon="📦", initial_sidebar_state="expanded")
@@ -203,44 +203,71 @@ st.markdown("""
 # FILE PARSING UTILITIES
 # ─────────────────────────────────────────────────────
 
+# Limits that keep a run responsive on Streamlit Cloud
+MAX_QTY_PER_ROW = 500
+MAX_TOTAL_ITEMS = 1000
+
+
+def decode_text(raw: bytes) -> str:
+    """Decode uploaded text, trying UTF-8 first, then the Turkish Windows code page."""
+    for encoding in ('utf-8-sig', 'cp1254'):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode('latin-1')
+
+
 def parse_csv(file) -> pd.DataFrame:
-    """Parse CSV file with auto-detection of separator."""
-    content = file.read().decode('utf-8')
-    # Try comma first, then semicolon
+    """Parse a CSV file, picking the separator that yields the most columns.
+
+    A semicolon-separated file is assumed to use decimal commas
+    (the default of Turkish/European Excel exports).
+    """
+    content = decode_text(file.read())
+    best = None
     for sep in [',', ';', '\t']:
         try:
-            df = pd.read_csv(StringIO(content), sep=sep)
-            if len(df.columns) >= 3:
-                return df
+            df = pd.read_csv(StringIO(content), sep=sep, decimal=',' if sep == ';' else '.')
         except Exception:
             continue
-    return pd.read_csv(StringIO(content))
+        if best is None or len(df.columns) > len(best.columns):
+            best = df
+    if best is None:
+        return pd.read_csv(StringIO(content))
+    return best
 
 
 def parse_excel(file) -> pd.DataFrame:
-    """Parse Excel (.xlsx / .xls) file."""
-    return pd.read_excel(file, engine='openpyxl')
+    """Parse an Excel file: .xlsx via openpyxl, legacy .xls via xlrd."""
+    engine = 'xlrd' if file.name.lower().endswith('.xls') else 'openpyxl'
+    return pd.read_excel(file, engine=engine)
+
+
+def _xml_value(text: str):
+    """Convert XML text to a finite number when possible, otherwise keep the text."""
+    text = text.strip()
+    try:
+        value = float(text.replace(',', '.'))
+    except ValueError:
+        return text
+    if not math.isfinite(value):
+        return text
+    return int(value) if value.is_integer() else value
 
 
 def parse_xml(file) -> pd.DataFrame:
-    """Parse XML file. Expects <items><item> or <bins><bin> structure."""
-    content = file.read().decode('utf-8')
-    root = ET.fromstring(content)
+    """Parse XML. Each child of the root is one record; its fields may be
+    child elements (<item><w>10</w></item>) or attributes (<item w="10"/>)."""
+    root = ET.fromstring(decode_text(file.read()))
     
     records = []
-    # Try to find child elements (item, bin, row, record, etc.)
     for child in root:
         record = {}
+        for key, value in child.attrib.items():
+            record[key.strip().lower()] = _xml_value(value)
         for field in child:
-            tag = field.tag.strip().lower()
-            text = field.text.strip() if field.text else ''
-            # Try numeric conversion
-            try:
-                record[tag] = float(text)
-                if record[tag] == int(record[tag]):
-                    record[tag] = int(record[tag])
-            except (ValueError, TypeError):
-                record[tag] = text
+            record[field.tag.strip().lower()] = _xml_value(field.text or '')
         if record:
             records.append(record)
     
@@ -249,8 +276,7 @@ def parse_xml(file) -> pd.DataFrame:
 
 def parse_json(file) -> pd.DataFrame:
     """Parse JSON file. Expects a list of objects."""
-    content = file.read().decode('utf-8')
-    data = json.loads(content)
+    data = json.loads(decode_text(file.read()))
     if isinstance(data, list):
         return pd.DataFrame(data)
     elif isinstance(data, dict):
@@ -277,33 +303,53 @@ def parse_uploaded_file(file) -> pd.DataFrame:
         raise ValueError(f"Unsupported file format: {name}")
 
 
+_TR_FOLD = str.maketrans({'ı': 'i', 'ş': 's', 'ğ': 'g', 'ü': 'u', 'ö': 'o', 'ç': 'c', '\u0307': None})
+
+
+def fold_header(text) -> str:
+    """Lower-case a header and fold Turkish letters to ASCII.
+
+    'GENİŞLİK', 'Genişlik' and 'genislik' all become 'genislik'. Plain
+    str.lower() alone turns 'İ' into 'i' + a combining dot, which breaks matching.
+    """
+    return str(text).strip().lower().translate(_TR_FOLD)
+
+
 def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize column names to expected format.
     
     Uses keyword-contains matching so columns like 'Width_cm', 
     'Height_mm', 'Depth_in', 'item_name' are all correctly detected.
-    Priority order ensures exact matches win over partial matches.
+    Exact matches win over partial matches, and in partial matching the
+    dimension keywords win over name keywords ('Item Width' is a width).
+    Turkish 'boy' is ambiguous: with a separate height column (En/Boy/Yükseklik)
+    it means length (depth); otherwise (En/Boy/Derinlik) it means height.
     """
-    # Define mapping rules: (target_name, exact_matches, contains_keywords)
+    folded_headers = {fold_header(c) for c in df.columns}
+    has_height_col = any(f in {'h', 'height', 'yukseklik'} or 'height' in f or 'yukseklik' in f
+                         for f in folded_headers)
+    boy_target = 'd' if has_height_col else 'h'
+
+    # (target_name, exact_matches, contains_keywords), all in folded form
     rules = [
-        ('name', 
-         {'name', 'item_name', 'item', 'isim', 'ad', 'ürün', 'urun', 'adi', 'adı', 'product', 'label'},
-         ['name', 'item', 'isim', 'ürün', 'urun', 'product', 'label', 'adi', 'adı']),
-        ('w',    
-         {'w', 'width', 'genişlik', 'genislik', 'en'},
-         ['width', 'genişlik', 'genislik']),
-        ('h',    
-         {'h', 'height', 'yükseklik', 'yukseklik', 'boy'},
-         ['height', 'yükseklik', 'yukseklik']),
-        ('d',    
-         {'d', 'depth', 'derinlik', 'uzunluk', 'length'},
+        ('w',
+         {'w', 'width', 'genislik', 'en'},
+         ['width', 'genislik']),
+        ('h',
+         {'h', 'height', 'yukseklik'} | ({'boy'} if boy_target == 'h' else set()),
+         ['height', 'yukseklik']),
+        ('d',
+         {'d', 'depth', 'derinlik', 'uzunluk', 'length'} | ({'boy'} if boy_target == 'd' else set()),
          ['depth', 'derinlik', 'uzunluk', 'length']),
-        ('qty',  
-         {'qty', 'quantity', 'count', 'adet', 'miktar', 'sayi', 'sayı'},
-         ['qty', 'quantity', 'count', 'adet', 'miktar', 'sayi', 'sayı']),
+        ('qty',
+         {'qty', 'quantity', 'count', 'adet', 'miktar', 'sayi'},
+         ['qty', 'quantity', 'adet', 'miktar']),
         ('weight',
-         {'weight', 'agirlik', 'ağırlık'},
-         ['weight', 'agirlik', 'ağırlık']),
+         {'weight', 'agirlik'},
+         ['weight', 'agirlik']),
+        ('name',
+         {'name', 'item_name', 'item', 'isim', 'ad', 'urun', 'adi', 'product', 'label'},
+         ['name', 'item', 'isim', 'urun', 'product', 'label']),
     ]
     
     col_map = {}
@@ -311,9 +357,9 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     
     # Pass 1: Exact matches (highest priority)
     for col in df.columns:
-        lower = col.strip().lower()
+        folded = fold_header(col)
         for target, exact_set, _ in rules:
-            if target not in mapped_targets and lower in exact_set:
+            if target not in mapped_targets and folded in exact_set:
                 col_map[col] = target
                 mapped_targets.add(target)
                 break
@@ -322,21 +368,24 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     for col in df.columns:
         if col in col_map:
             continue
-        lower = col.strip().lower()
-        # Remove common suffixes/units for cleaner matching
-        cleaned = lower.replace('_', ' ').replace('-', ' ')
+        cleaned = fold_header(col).replace('_', ' ').replace('-', ' ')
         for target, _, keywords in rules:
-            if target not in mapped_targets:
-                for kw in keywords:
-                    if kw in cleaned:
-                        col_map[col] = target
-                        mapped_targets.add(target)
-                        break
-                if col in col_map:
-                    break
+            if target not in mapped_targets and any(kw in cleaned for kw in keywords):
+                col_map[col] = target
+                mapped_targets.add(target)
+                break
     
     df = df.rename(columns=col_map)
     return df
+
+
+def to_number(series: pd.Series) -> pd.Series:
+    """Convert a column to numbers, accepting decimal commas ('12,5').
+    Non-numeric and non-finite values (inf) become NaN."""
+    if series.dtype == object or pd.api.types.is_string_dtype(series):
+        series = series.astype(str).str.strip().str.replace(',', '.', regex=False)
+    values = pd.to_numeric(series, errors='coerce')
+    return values.where(values.abs() != float('inf'))
 
 
 def validate_items_df(df: pd.DataFrame) -> tuple:
@@ -352,9 +401,9 @@ def validate_items_df(df: pd.DataFrame) -> tuple:
     if 'qty' not in df.columns:
         df['qty'] = 1
     
-    # Convert to numeric
+    # Convert to numeric (accepts decimal commas; inf/text become NaN)
     for col in ['w', 'h', 'd', 'qty']:
-        df[col] = pd.to_numeric(df[col], errors='coerce')
+        df[col] = to_number(df[col])
     
     # Drop rows with NaN in critical columns
     before = len(df)
@@ -363,9 +412,9 @@ def validate_items_df(df: pd.DataFrame) -> tuple:
 
     df['qty'] = df['qty'].fillna(1)
 
-    # Reject non-physical rows: every dimension must be > 0 and qty >= 1
+    # Reject non-physical rows: every dimension must be > 0 and 1 <= qty <= limit
     bad_dims = (df[['w', 'h', 'd']] <= 0).any(axis=1)
-    bad_qty = df['qty'] < 1
+    bad_qty = (df['qty'] < 1) | (df['qty'] > MAX_QTY_PER_ROW)
     invalid = bad_dims | bad_qty
     rejected = int(invalid.sum())
     df = df[~invalid].copy()
@@ -373,14 +422,15 @@ def validate_items_df(df: pd.DataFrame) -> tuple:
 
     if df.empty:
         return False, (
-            "No valid rows to import. Dimensions must be greater than 0 and quantity at least 1."
+            "No valid rows to import. Dimensions must be greater than 0 and "
+            f"quantity between 1 and {MAX_QTY_PER_ROW}."
         ), df
 
     msg = f"✅ {len(df)} items ready to import."
     if dropped > 0:
         msg += f" ({dropped} rows skipped due to invalid data)"
     if rejected > 0:
-        msg += f" ({rejected} rows rejected: dimensions must be > 0 and quantity ≥ 1)"
+        msg += f" ({rejected} rows rejected: dimensions must be > 0 and quantity 1–{MAX_QTY_PER_ROW})"
 
     return True, msg, df
 
@@ -393,7 +443,7 @@ def validate_bins_df(df: pd.DataFrame) -> tuple:
         return False, f"Missing required columns: {', '.join(missing)}. Found: {', '.join(df.columns)}", df
     
     for col in ['w', 'h', 'd']:
-        df[col] = pd.to_numeric(df[col], errors='coerce')
+        df[col] = to_number(df[col])
     
     before = len(df)
     df = df.dropna(subset=['w', 'h', 'd'])
@@ -437,6 +487,10 @@ st.title("📦 3D LOGISTICS OPTIMIZER")
 st.markdown("*Intelligent 3D bin packing with real-time visualization*")
 st.markdown("---")
 
+# One-shot message set before an st.rerun() (e.g. after an import)
+if 'flash' in st.session_state:
+    st.success(st.session_state.pop('flash'))
+
 
 # ─────────────────────────────────────────────────────
 # SIDEBAR
@@ -451,9 +505,9 @@ with st.sidebar:
     bin_h = st.number_input("Height", min_value=1.0, value=50.0, key='bin_h')
     bin_d = st.number_input("Depth", min_value=1.0, value=50.0, key='bin_d')
     
-    if st.button("➕ Add Bin Type", use_container_width=True):
+    if st.button("➕ Add Container", width="stretch"):
         st.session_state.bins.append({"w": bin_w, "h": bin_h, "d": bin_d})
-        st.success("✅ Bin added.")
+        st.success("✅ Container added.")
 
     st.markdown("---")
     
@@ -463,9 +517,9 @@ with st.sidebar:
     with col1: i_w = st.number_input("W", min_value=1.0, value=10.0)
     with col2: i_h = st.number_input("H", min_value=1.0, value=10.0)
     with col3: i_d = st.number_input("D", min_value=1.0, value=10.0)
-    qty = st.number_input("Quantity", min_value=1, value=1)
+    qty = st.number_input("Quantity", min_value=1, max_value=MAX_QTY_PER_ROW, value=1)
     
-    if st.button("➕ Add Item", use_container_width=True):
+    if st.button("➕ Add Item", width="stretch"):
         st.session_state.cargo_items.append({
             "name": item_name, "w": i_w, "h": i_h, "d": i_d, "qty": qty
         })
@@ -473,7 +527,7 @@ with st.sidebar:
     
     st.markdown("---")
         
-    if st.button("🗑️ Clear All", use_container_width=True):
+    if st.button("🗑️ Clear All", width="stretch"):
         st.session_state.cargo_items = []
         st.session_state.bins = []
         st.session_state.pop('pack_result', None)
@@ -509,7 +563,7 @@ with st.expander("📁 **Import Data from File** (CSV, Excel, XML, JSON)", expan
         items_file = st.file_uploader(
             "Upload items file",
             type=['csv', 'xlsx', 'xls', 'xml', 'json'],
-            key='items_uploader',
+            key=f"items_uploader_{st.session_state.get('items_upload_n', 0)}",
             help="Supported: CSV, Excel, XML, JSON"
         )
         
@@ -521,7 +575,7 @@ with st.expander("📁 **Import Data from File** (CSV, Excel, XML, JSON)", expan
                 
                 if is_valid:
                     st.success(msg)
-                    st.dataframe(df, use_container_width=True, height=200)
+                    st.dataframe(df, width="stretch", height=200)
                     
                     import_mode = st.radio(
                         "Import mode:",
@@ -530,17 +584,18 @@ with st.expander("📁 **Import Data from File** (CSV, Excel, XML, JSON)", expan
                         horizontal=True
                     )
                     
-                    if st.button("✅ Import Items", key="btn_import_items", use_container_width=True):
+                    if st.button("✅ Import Items", key="btn_import_items", width="stretch"):
                         new_items = df[['name', 'w', 'h', 'd', 'qty']].to_dict('records')
                         if import_mode == "Replace all items":
                             st.session_state.cargo_items = new_items
                         else:
                             st.session_state.cargo_items.extend(new_items)
-                        st.success(f"🎉 {len(new_items)} items imported!")
+                        st.session_state.flash = f"🎉 {len(new_items)} items imported!"
+                        st.session_state.items_upload_n = st.session_state.get('items_upload_n', 0) + 1
                         st.rerun()
                 else:
                     st.error(msg)
-                    st.dataframe(df, use_container_width=True)
+                    st.dataframe(df, width="stretch")
             except Exception as e:
                 st.error(f"❌ Error parsing file: {e}")
     
@@ -549,7 +604,7 @@ with st.expander("📁 **Import Data from File** (CSV, Excel, XML, JSON)", expan
         bins_file = st.file_uploader(
             "Upload containers file",
             type=['csv', 'xlsx', 'xls', 'xml', 'json'],
-            key='bins_uploader',
+            key=f"bins_uploader_{st.session_state.get('bins_upload_n', 0)}",
             help="Supported: CSV, Excel, XML, JSON"
         )
         
@@ -561,7 +616,7 @@ with st.expander("📁 **Import Data from File** (CSV, Excel, XML, JSON)", expan
                 
                 if is_valid:
                     st.success(msg)
-                    st.dataframe(df[['w', 'h', 'd']], use_container_width=True, height=200)
+                    st.dataframe(df[['w', 'h', 'd']], width="stretch", height=200)
                     
                     import_mode = st.radio(
                         "Import mode:",
@@ -570,17 +625,18 @@ with st.expander("📁 **Import Data from File** (CSV, Excel, XML, JSON)", expan
                         horizontal=True
                     )
                     
-                    if st.button("✅ Import Containers", key="btn_import_bins", use_container_width=True):
+                    if st.button("✅ Import Containers", key="btn_import_bins", width="stretch"):
                         new_bins = df[['w', 'h', 'd']].to_dict('records')
                         if import_mode == "Replace all bins":
                             st.session_state.bins = new_bins
                         else:
                             st.session_state.bins.extend(new_bins)
-                        st.success(f"🎉 {len(new_bins)} containers imported!")
+                        st.session_state.flash = f"🎉 {len(new_bins)} containers imported!"
+                        st.session_state.bins_upload_n = st.session_state.get('bins_upload_n', 0) + 1
                         st.rerun()
                 else:
                     st.error(msg)
-                    st.dataframe(df, use_container_width=True)
+                    st.dataframe(df, width="stretch")
             except Exception as e:
                 st.error(f"❌ Error parsing file: {e}")
 
@@ -597,7 +653,7 @@ with col_left:
     if st.session_state.cargo_items:
         try:
             df = pd.DataFrame(st.session_state.cargo_items)
-            st.dataframe(df, use_container_width=True)
+            st.dataframe(df, width="stretch")
         except Exception as e:
             st.error(f"Error displaying items: {e}")
             st.write("Raw items data:", st.session_state.cargo_items)
@@ -606,11 +662,11 @@ with col_left:
         
     st.subheader("🏗️ Container Types")
     if not st.session_state.bins:
-        st.info(f"Using default bin: {bin_w} × {bin_h} × {bin_d}")
+        st.info(f"Using up to 5 default containers of {bin_w} × {bin_h} × {bin_d}")
     else:
-        st.dataframe(pd.DataFrame(st.session_state.bins), use_container_width=True)
+        st.dataframe(pd.DataFrame(st.session_state.bins), width="stretch")
 
-    pack_btn = st.button("🚀 RUN OPTIMIZATION", use_container_width=True)
+    pack_btn = st.button("🚀 RUN OPTIMIZATION", width="stretch")
 
 def current_inputs_signature():
     """Snapshot of everything that affects packing, to detect stale results."""
@@ -640,9 +696,14 @@ def run_packing():
 
 with col_right:
     if pack_btn:
-        with st.spinner("Packing items…"):
-            st.session_state.pack_result = run_packing()
-            st.session_state.pack_signature = current_inputs_signature()
+        total_items = sum(int(it['qty']) for it in st.session_state.cargo_items)
+        if total_items > MAX_TOTAL_ITEMS:
+            st.error(f"Too many items: {total_items:,}. The limit is {MAX_TOTAL_ITEMS:,} per run "
+                     "to keep the app responsive. Reduce the quantities and try again.")
+        else:
+            with st.spinner(f"Packing {total_items} items…"):
+                st.session_state.pack_result = run_packing()
+                st.session_state.pack_signature = current_inputs_signature()
 
     packer = st.session_state.get('pack_result')
     if packer is not None:
@@ -654,16 +715,22 @@ with col_right:
         
         # Display Unfitted Items globally
         if packer.unfit_items:
-             st.error(f"⚠️ {len(packer.unfit_items)} items could not be packed into any bin.")
+             n_unfit = len(packer.unfit_items)
+             st.error(f"⚠️ {n_unfit} item{'s' if n_unfit != 1 else ''} could not be packed into any container.")
              with st.expander("Show Unfitted Items"):
                  st.dataframe(pd.DataFrame([{'Name': i.name, 'Vol': i.get_volume()} for i in packer.unfit_items]))
         
-        if not packer.bins:
-            st.warning("No bins created.")
+        used_bins = [b for b in packer.bins if b.items]
+        empty_count = len(packer.bins) - len(used_bins)
+        if not used_bins:
+            st.warning("No items could be placed in any container.")
         else:
-            tabs = st.tabs([f"📦 {b.name}" for b in packer.bins])
+            if empty_count:
+                st.caption(f"{len(used_bins)} of {len(packer.bins)} containers used; "
+                           f"{empty_count} empty container{'s' if empty_count != 1 else ''} hidden.")
+            tabs = st.tabs([f"📦 {b.name}" for b in used_bins])
             
-            for i, bin_obj in enumerate(packer.bins):
+            for i, bin_obj in enumerate(used_bins):
                 with tabs[i]:
                     # Stats
                     total_vol = bin_obj.get_volume()
@@ -676,13 +743,10 @@ with col_right:
                     c3.metric("📐 Bin Volume", f"{total_vol:,.0f}")
                     
                     # Visualization
-                    if len(bin_obj.items) > 0:
-                        fig = visualize_bin(bin_obj)
-                        # A unique key is required: bins with identical contents
-                        # would otherwise get the same auto-generated element ID.
-                        st.plotly_chart(fig, width="stretch", key=f"bin_chart_{i}")
-                    else:
-                        st.info("Bin is empty.")
+                    fig = visualize_bin(bin_obj)
+                    # A unique key is required: bins with identical contents
+                    # would otherwise get the same auto-generated element ID.
+                    st.plotly_chart(fig, width="stretch", key=f"bin_chart_{i}")
     else:
         # Show placeholder when no optimization has run
         st.markdown("""
