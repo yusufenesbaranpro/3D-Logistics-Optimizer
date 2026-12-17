@@ -31,9 +31,11 @@ def run_opt(at):
 def metrics_by_tab(at):
     m = [(x.label, x.value) for x in at.metric]
     out = []
-    for k in range(0, len(m), 3):
+    # Each result tab shows 4 metrics: items, utilisation, volume, load (kg)
+    for k in range(0, len(m), 4):
         out.append({"packed": int(m[k][1]), "util": float(m[k + 1][1].rstrip("%")),
-                    "vol": float(m[k + 2][1].replace(",", ""))})
+                    "vol": float(m[k + 2][1].replace(",", "")),
+                    "load": float(m[k + 3][1].split("/")[0].replace(",", ""))})
     return out
 
 
@@ -61,7 +63,7 @@ def upload_items(at, name, data, mode="Replace all items"):
     return True
 
 
-def upload_bins(at, name, data, mode="Replace all bins"):
+def upload_bins(at, name, data, mode="Replace all containers"):
     at.file_uploader(key=uploader_key(at, "bins")).upload(name, data)
     at.run()
     assert not at.exception, at.exception
@@ -79,10 +81,10 @@ def expected_packing(at):
     p = Packer()
     if ss.bins:
         for i, b in enumerate(ss.bins):
-            p.add_bin(Bin(f"Bin {i+1}", b["w"], b["h"], b["d"]))
+            p.add_bin(Bin(f"Container {i+1}", b["w"], b["h"], b["d"]))
     else:
         for i in range(5):
-            p.add_bin(Bin(f"Bin {i+1}", at.number_input(key="bin_w").value,
+            p.add_bin(Bin(f"Container {i+1}", at.number_input(key="bin_w").value,
                           at.number_input(key="bin_h").value, at.number_input(key="bin_d").value))
     for it in ss.cargo_items:
         for _ in range(it["qty"]):
@@ -138,7 +140,7 @@ def test_sidebar_add_bin_and_item():
     at.number_input(key="bin_h").set_value(40.0)
     at.number_input(key="bin_d").set_value(40.0)
     btn(at, "Add Container").click().run()
-    assert at.session_state.bins == [{"w": 40.0, "h": 40.0, "d": 40.0}]
+    assert at.session_state.bins == [{"w": 40.0, "h": 40.0, "d": 40.0, "max_weight": 0.0}]
     at.text_input[0].set_value("Pallet")
     btn(at, "Add Item").click().run()
     assert at.session_state.cargo_items[-1]["name"] == "Pallet"
@@ -279,13 +281,13 @@ def test_import_twice_is_prevented_and_flash_shown():
 def test_bins_import_twice_prevented_and_flash():
     at = new_app()
     data = open(os.path.join(EXAMPLES, "sample_bins.csv"), "rb").read()
-    assert upload_bins(at, "sample_bins.csv", data, mode="Append to existing bins")
+    assert upload_bins(at, "sample_bins.csv", data, mode="Append to existing containers")
     assert len(at.session_state.bins) == 2
     assert uploader_key(at, "bins") == "bins_uploader_1"
     assert not any("Import Containers" in b.label for b in at.button)
     assert any("2 containers imported!" in s.value for s in at.success)
     # a second import with the same file is a fresh upload, not a re-click
-    assert upload_bins(at, "sample_bins.csv", data, mode="Append to existing bins")
+    assert upload_bins(at, "sample_bins.csv", data, mode="Append to existing containers")
     assert len(at.session_state.bins) == 4
     assert uploader_key(at, "bins") == "bins_uploader_2"
 
@@ -331,8 +333,8 @@ def test_only_used_containers_get_tabs_in_insertion_order():
     assert len(at.session_state.bins) == 3
     at.session_state.cargo_items = [{"name": "X", "w": 15.0, "h": 15.0, "d": 15.0, "qty": 1}]
     run_opt(at)
-    # 15^3 cannot enter Bin 1 (10^3); smallest-fit is Bin 3 (20^3); Bin 2 stays empty
-    assert [t.label for t in at.tabs] == ["📦 Bin 3"]
+    # 15^3 cannot enter Container 1 (10^3); smallest-fit is Container 3 (20^3); Container 2 stays empty
+    assert [t.label for t in at.tabs] == ["📦 Container 3"]
     assert any("1 of 3 containers used; 2 empty containers hidden." in c.value for c in at.caption)
 
 
@@ -346,7 +348,7 @@ def test_tabs_follow_bin_insertion_order_when_several_used():
     at.session_state.cargo_items = [{"name": "A", "w": 25.0, "h": 25.0, "d": 25.0, "qty": 1},
                                     {"name": "B", "w": 5.0, "h": 5.0, "d": 5.0, "qty": 1}]
     run_opt(at)
-    assert [t.label for t in at.tabs] == ["📦 Bin 1", "📦 Bin 2"]
+    assert [t.label for t in at.tabs] == ["📦 Container 1", "📦 Container 2"]
 
 
 def test_no_items_placed_warning_and_singular_unfit_message():

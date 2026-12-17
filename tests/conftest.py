@@ -1,10 +1,8 @@
 """Shared fixtures/helpers for the 3D-Logistics-Optimizer test suite.
 
-Repo modules are imported via sys.path. Pure helper functions from app.py
-are extracted with `ast` so that the Streamlit UI code at module level is not
-executed.
+Repo modules (packer, io_utils, services, visualizer) are imported via
+sys.path; the Streamlit app itself is exercised through streamlit.testing.
 """
-import ast
 import io
 import itertools
 import json
@@ -24,41 +22,14 @@ from packer import Bin, Item, Packer  # noqa: E402
 
 APP_PATH = os.path.join(REPO, "app.py")
 EXAMPLES = os.path.join(REPO, "examples")
-ROOT_CSV = os.path.join(REPO, "Item_Name,Width_cm,Height_cm,Depth_.csv")
-# The furniture CSV at the repo root has an unusual name and may be moved;
-# tests that use it are skipped when it is not there.
-requires_root_csv = pytest.mark.skipif(not os.path.exists(ROOT_CSV), reason="root furniture CSV not present")
+# Turkish household-goods example (16 rows, 34 items, with weights)
+ROOT_CSV = os.path.join(EXAMPLES, "sample_furniture_tr.csv")
+requires_root_csv = pytest.mark.skipif(not os.path.exists(ROOT_CSV), reason="furniture example CSV not present")
 
-APP_FUNCS = [
-    "parse_csv", "parse_excel", "parse_xml", "parse_json",
-    "parse_uploaded_file", "normalize_columns",
-    "validate_items_df", "validate_bins_df",
-]
+import io_utils  # noqa: E402
 
-
-def _load_app_functions():
-    src = open(APP_PATH, encoding="utf-8").read()
-    tree = ast.parse(src)
-    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)]
-    found = {f.name for f in funcs}
-    # Module-level imports (except streamlit) and constant assignments that the
-    # helpers depend on (MAX_*, _TR_FOLD, ...). UI calls are expressions/with
-    # blocks and are not picked up.
-    support = [n for n in tree.body
-               if (isinstance(n, (ast.Import, ast.ImportFrom))
-                   and not any(a.name.startswith('streamlit') for a in n.names)
-                   and getattr(n, 'module', '') not in ('packer', 'visualizer'))
-               or (isinstance(n, ast.Assign) and all(isinstance(t, ast.Name) and (t.id.isupper() or t.id.startswith('_')) for t in n.targets))]
-    funcs = support + funcs
-    missing = set(APP_FUNCS) - found
-    assert not missing, f"app.py no longer defines {missing}"
-    mod = ast.Module(body=funcs, type_ignores=[])
-    ns = {"pd": pd, "json": json, "ET": ET, "BytesIO": BytesIO, "StringIO": StringIO}
-    exec(compile(mod, APP_PATH, "exec"), ns)
-    return ns
-
-
-APP = _load_app_functions()
+# Parsing/validation helpers by name (kept as a mapping for the tests' APP["..."] lookups)
+APP = vars(io_utils)
 
 
 class FakeUpload(io.BytesIO):

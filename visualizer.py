@@ -1,4 +1,5 @@
 import plotly.graph_objects as go
+import html
 from typing import List
 from packer import Bin, Item
 
@@ -22,6 +23,31 @@ ITEM_COLORS = [
 ]
 
 
+def _num(v) -> str:
+    """Up to 1 decimal place, no trailing '.0' for whole numbers."""
+    s = f"{float(v):.1f}"
+    return s[:-2] if s.endswith(".0") else s
+
+
+def _hover_text(item: Item, unit: str = "") -> str:
+    dx, dy, dz = item.get_dimension()
+    x, y, z = item.position
+    u = f" {unit}" if unit else ""
+    name = html.escape(str(item.name))
+    text = (f"<b>{name}</b><br>"
+            f"Size (W×H×D): {_num(dx)}×{_num(dy)}×{_num(dz)}{u}<br>"
+            f"Position (x, y, z): ({_num(x)}, {_num(y)}, {_num(z)})")
+    weight = getattr(item, "weight", 0) or 0
+    if weight > 0:
+        text += f"<br>Weight: {_num(weight)}"
+    return text
+
+
+# Triangles (vertex indices into the 8 cube corners) for the 6 faces.
+_TRI_I = [0, 0, 4, 4, 0, 0, 3, 3, 0, 0, 1, 1]
+_TRI_J = [1, 2, 5, 6, 1, 5, 2, 6, 3, 7, 2, 6]
+_TRI_K = [2, 3, 6, 7, 5, 4, 6, 7, 7, 4, 6, 5]
+
 # Coordinate mapping
 # The packer uses (x = width, y = height, z = depth), while Plotly draws its
 # z axis vertically. Every trace therefore passes the packer's y values as
@@ -44,7 +70,7 @@ def get_cube_mesh(item: Item, color='#6C63FF', opacity=0.75):
         flatshading=True,
         name=item.name,
         hoverinfo='text',
-        hovertext=f"{item.name}<br>{dx:.0f}×{dy:.0f}×{dz:.0f}"
+        hovertext=_hover_text(item)
     ), X, Y, Z
 
 def get_cube_wireframe(X, Y, Z, color='white'):
@@ -65,81 +91,105 @@ def get_cube_wireframe(X, Y, Z, color='white'):
         showlegend=False
     )
 
-def visualize_bin(bin: Bin):
+def _axis(title):
+    return dict(
+        title=dict(text=title, font=dict(color='#C8D0E0')),
+        showbackground=True,
+        backgroundcolor='rgba(15, 22, 41, 0.5)',
+        showgrid=True,
+        gridcolor='rgba(108, 99, 255, 0.15)',
+        showline=False,
+        zeroline=False,
+        visible=True,
+        color='#9AA5BA',
+    )
+
+
+def visualize_bin(bin: Bin, unit: str = "cm"):
     fig = go.Figure()
-    
+
     W, H, D = bin.width, bin.height, bin.depth
-    
+
     # Container corner points
     BX = [0, W, W, 0, 0, W, W, 0]
     BY = [0, 0, H, H, 0, 0, H, H]
     BZ = [0, 0, 0, 0, D, D, D, D]
-    
-    # Container wireframe — soft blue glow
+
+    # Container wireframe - soft blue glow (never in the legend)
     bin_wire = get_cube_wireframe(BX, BY, BZ, color='rgba(108, 99, 255, 0.6)')
     bin_wire.line.width = 3
     fig.add_trace(bin_wire)
-    
-    # Draw packed items with distinct colors
-    for idx, item in enumerate(bin.items):
-        color = ITEM_COLORS[idx % len(ITEM_COLORS)]
-        mesh, X, Y, Z = get_cube_mesh(item, color=color, opacity=0.7)
-        # Slightly brighter wireframe for edge definition
-        wire_color = 'rgba(255, 255, 255, 0.4)'
-        wire = get_cube_wireframe(X, Y, Z, color=wire_color)
-        wire.line.width = 1.5
-        
-        fig.add_trace(mesh)
-        fig.add_trace(wire)
-    
-    # Layout — dark blue background matching the app theme
+
+    # Group items by name, in order of first appearance -> stable colours.
+    groups = {}
+    for item in bin.items:
+        groups.setdefault(item.name, []).append(item)
+
+    wire_color = 'rgba(255, 255, 255, 0.4)'
+    for gi, (name, items) in enumerate(groups.items()):
+        color = ITEM_COLORS[gi % len(ITEM_COLORS)]
+        vx, vy, vz, hover = [], [], [], []
+        ti, tj, tk = [], [], []
+        ex, ey, ez = [], [], []
+        for n, item in enumerate(items):
+            x, y, z = item.position
+            dx, dy, dz = item.get_dimension()
+            X = [x, x+dx, x+dx, x, x, x+dx, x+dx, x]
+            Y = [y, y, y+dy, y+dy, y, y, y+dy, y+dy]
+            Z = [z, z, z, z, z+dz, z+dz, z+dz, z+dz]
+            vx += X; vy += Y; vz += Z
+            hover += [_hover_text(item, unit)] * 8
+            base = 8 * n
+            ti += [base + v for v in _TRI_I]
+            tj += [base + v for v in _TRI_J]
+            tk += [base + v for v in _TRI_K]
+            # 12 edges as 4 polylines separated by None
+            for path in ((0, 1, 2, 3, 0, 4, 5, 6, 7, 4), (1, 5), (2, 6), (3, 7)):
+                ex += [X[p] for p in path] + [None]
+                ey += [Y[p] for p in path] + [None]
+                ez += [Z[p] for p in path] + [None]
+
+        label = f"{name} ×{len(items)}"
+        group = f"item-{gi}"
+        # packer y (height) goes on Plotly's vertical z axis
+        fig.add_trace(go.Mesh3d(
+            x=vx, y=vz, z=vy, i=ti, j=tj, k=tk,
+            color=color, opacity=0.7, flatshading=True,
+            name=label, legendgroup=group, showlegend=True,
+            hoverinfo='text', hovertext=hover,
+        ))
+        fig.add_trace(go.Scatter3d(
+            x=ex, y=ez, z=ey, mode='lines',
+            line=dict(color=wire_color, width=1.5),
+            hoverinfo='none', showlegend=False, legendgroup=group, name=label,
+        ))
+
     fig.update_layout(
         scene=dict(
-            xaxis=dict(
-                title='Width',
-                showbackground=True,
-                backgroundcolor='rgba(15, 22, 41, 0.5)',
-                showgrid=True,
-                gridcolor='rgba(108, 99, 255, 0.08)',
-                showline=False,
-                zeroline=False,
-                visible=True,
-                color='#7A8599'
+            xaxis=_axis(f'Width ({unit})'),
+            yaxis=_axis(f'Depth ({unit})'),
+            zaxis=_axis(f'Height ({unit})'),
+            aspectmode='data',
+            camera=dict(
+                up=dict(x=0, y=0, z=1),
+                eye=dict(x=1.5, y=-1.6, z=1.0),  # front-right-top
+                center=dict(x=0, y=0, z=-0.1),
             ),
-            yaxis=dict(
-                title='Depth',
-                showbackground=True,
-                backgroundcolor='rgba(15, 22, 41, 0.5)',
-                showgrid=True,
-                gridcolor='rgba(108, 99, 255, 0.08)',
-                showline=False,
-                zeroline=False,
-                visible=True,
-                color='#7A8599'
-            ),
-            zaxis=dict(
-                title='Height',
-                showbackground=True,
-                backgroundcolor='rgba(15, 22, 41, 0.5)',
-                showgrid=True,
-                gridcolor='rgba(108, 99, 255, 0.08)',
-                showline=False,
-                zeroline=False,
-                visible=True,
-                color='#7A8599'
-            ),
-            aspectmode='data'
         ),
+        height=560,
         margin=dict(l=0, r=0, b=0, t=0),
         paper_bgcolor='#0B1120',
         plot_bgcolor='#0B1120',
         font=dict(color='#C8D0E0', family='Inter'),
         showlegend=True,
         legend=dict(
-            bgcolor='rgba(26, 35, 64, 0.7)',
-            bordercolor='rgba(108, 99, 255, 0.2)',
+            orientation='h',
+            x=0.5, xanchor='center',
+            y=0.0, yanchor='bottom',
+            bgcolor='rgba(26, 35, 64, 0.75)',
+            bordercolor='rgba(108, 99, 255, 0.3)',
             borderwidth=1,
-            font=dict(color='#E0E6F0')
-        )
+            font=dict(color='#E0E6F0', size=12),
+        ),
     )
     return fig
