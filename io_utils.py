@@ -7,6 +7,7 @@ matched in English and Turkish (see normalize_columns).
 """
 import json
 import math
+import re
 import xml.etree.ElementTree as ET
 from io import StringIO
 
@@ -129,6 +130,18 @@ def fold_header(text) -> str:
     return str(text).strip().lower().translate(_TR_FOLD)
 
 
+_UNIT_SUFFIX = re.compile(r'[\s_\-]*(cm|mm|kg)$')
+_BRACKETS = re.compile(r'[(\[].*?[)\]]')
+
+
+def strip_units(folded: str) -> str:
+    """Drop unit hints from a folded header: 'en (cm)' -> 'en', 'boy_cm' -> 'boy',
+    'agirlik [kg]' -> 'agirlik'. Lets short exact names like 'en' or 'boy'
+    match even when the file adds a unit."""
+    base = _BRACKETS.sub('', folded).strip()
+    return _UNIT_SUFFIX.sub('', base).strip() or folded
+
+
 def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     """Normalize column names to expected format.
     
@@ -140,7 +153,7 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     it means length (depth); otherwise (En/Boy/Derinlik) it means height.
     """
     folded_headers = {fold_header(c) for c in df.columns}
-    has_height_col = any(f in {'h', 'height', 'yukseklik'} or 'height' in f or 'yukseklik' in f
+    has_height_col = any(strip_units(f) in {'h', 'height', 'yukseklik'} or 'height' in f or 'yukseklik' in f
                          for f in folded_headers)
     boy_target = 'd' if has_height_col else 'h'
 
@@ -172,11 +185,12 @@ def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
     col_map = {}
     mapped_targets = set()  # Prevent duplicate mappings
     
-    # Pass 1: Exact matches (highest priority)
+    # Pass 1: Exact matches (highest priority), ignoring unit hints like '(cm)'
     for col in df.columns:
         folded = fold_header(col)
+        base = strip_units(folded)
         for target, exact_set, _ in rules:
-            if target not in mapped_targets and folded in exact_set:
+            if target not in mapped_targets and (folded in exact_set or base in exact_set):
                 col_map[col] = target
                 mapped_targets.add(target)
                 break

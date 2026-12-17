@@ -394,3 +394,19 @@ def test_bins_non_positive_rows_rejected_but_valid_ones_kept():
 def test_xls_read_with_xlrd():
     import xlrd  # noqa: F401  (must be installed; requirements.txt lists it)
     assert "xlrd" in open(os.path.join(os.path.dirname(EXAMPLES), "requirements.txt")).read()
+
+
+def test_short_turkish_headers_with_unit_suffix():
+    """Regression: 'En (cm)' / 'Boy (cm)' were not recognised because the short
+    names only match exactly and the unit hint broke the exact match."""
+    data = ("Ürün Adı;En (cm);Boy (cm);Yükseklik (cm);Adet;Ağırlık (kg)\n"
+            "Buzdolabı;70;75;185;1;90\nMikrodalga;50;40;30;2;15,5\n").encode("cp1254")
+    ok, msg, df = import_items("x.csv", data)
+    assert ok, msg
+    first = df.iloc[0]
+    assert (first.w, first.h, first.d, first.weight) == (70, 185, 75, 90)   # boy = depth here
+    assert df.iloc[1].weight == 15.5
+    # without a height column, 'Boy (cm)' is the height
+    ok, msg, df = import_items("x.csv", "isim,En_cm,Boy_cm,Derinlik [cm]\nA,1,2,3\n")
+    assert ok, msg
+    assert (df.iloc[0].w, df.iloc[0].h, df.iloc[0].d) == (1, 2, 3)
