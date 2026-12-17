@@ -1,6 +1,5 @@
-streamlit
-plotly
-pandas
-numpy
-openpyxl
-lxml
+streamlit>=1.52,<2
+pandas>=2.0,<4
+plotly>=5.0,<8
+openpyxl>=3.1,<4
+xlrd>=2.0,<3
