@@ -23,6 +23,11 @@ ITEM_COLORS = [
 ]
 
 
+# Coordinate mapping
+# The packer uses (x = width, y = height, z = depth), while Plotly draws its
+# z axis vertically. Every trace therefore passes the packer's y values as
+# Plotly's z and the packer's z values as Plotly's y, so height points up.
+
 def get_cube_mesh(item: Item, color='#6C63FF', opacity=0.75):
     x, y, z = item.position
     dx, dy, dz = item.get_dimension()
@@ -33,13 +38,13 @@ def get_cube_mesh(item: Item, color='#6C63FF', opacity=0.75):
     Z = [z, z, z, z, z+dz, z+dz, z+dz, z+dz]
     
     return go.Mesh3d(
-        x=X, y=Y, z=Z,
+        x=X, y=Z, z=Y,  # height (packer y) on the vertical axis
         color=color,
         opacity=opacity,
         alphahull=0,
         flatshading=True,
         name=item.name,
-        hoverinfo='name',
+        hoverinfo='text',
         hovertext=f"{item.name}<br>{dx:.0f}×{dy:.0f}×{dz:.0f}"
     ), X, Y, Z
 
@@ -54,7 +59,7 @@ def get_cube_wireframe(X, Y, Z, color='white'):
     Ze = [Z[0], Z[1], Z[2], Z[3], Z[0], Z[4], Z[5], Z[6], Z[7], Z[4], None, Z[1], Z[5], None, Z[2], Z[6], None, Z[3], Z[7]]
     
     return go.Scatter3d(
-        x=Xe, y=Ye, z=Ze,
+        x=Xe, y=Ze, z=Ye,  # height (packer y) on the vertical axis
         mode='lines',
         line=dict(color=color, width=2),
         hoverinfo='none',
@@ -103,7 +108,7 @@ def visualize_bin(bin: Bin):
                 color='#7A8599'
             ),
             yaxis=dict(
-                title='Height',
+                title='Depth',
                 showbackground=True,
                 backgroundcolor='rgba(15, 22, 41, 0.5)',
                 showgrid=True,
@@ -114,7 +119,7 @@ def visualize_bin(bin: Bin):
                 color='#7A8599'
             ),
             zaxis=dict(
-                title='Depth',
+                title='Height',
                 showbackground=True,
                 backgroundcolor='rgba(15, 22, 41, 0.5)',
                 showgrid=True,

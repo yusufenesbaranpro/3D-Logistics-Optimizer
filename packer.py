@@ -50,6 +50,11 @@ class Bin:
         
         # Check if item fits in bin dimensions
         d = item.get_dimension()
+        # Items with a zero or negative dimension can never be placed: they
+        # would pass the bounds and overlap checks while occupying no space.
+        if min(d) <= 0:
+            item.position = valid_item_position
+            return False
         if (
             pivot[0] + d[0] <= self.width and
             pivot[1] + d[1] <= self.height and

@@ -1,0 +1,9 @@
+# Force the dark "Midnight Blue" theme regardless of the visitor's OS setting.
+# The custom CSS in app.py assumes a dark base; without this, Streamlit's
+# light theme leaves sidebar labels and tabs nearly invisible.
+[theme]
+base = "dark"
+primaryColor = "#6C63FF"
+backgroundColor = "#0F1629"
+secondaryBackgroundColor = "#1A2340"
+textColor = "#E0E6F0"
