@@ -58,6 +58,19 @@ Uses a heuristic **First Fit Decreasing** algorithm with 6-axis rotation support
 streamlit run app.py
 ```
 
+## 🧪 Running the Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The suite in `tests/` covers the packer (no overlaps, items stay inside their
+container, base support, randomized property checks), file import (CSV, Excel,
+XML, JSON, Turkish headers and encodings) and the Streamlit app end to end via
+`streamlit.testing`. Performance measurements are marked `slow` and skipped by
+default; run them with `pytest -m slow -s`.
+
 ## 📁 File Import Format
 
 ### Items (CSV example)
