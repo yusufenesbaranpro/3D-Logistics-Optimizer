@@ -106,4 +106,4 @@ w,h,d,max_weight
 
 ## 📝 License
 
-MIT License
+MIT License — see [LICENSE](LICENSE).
