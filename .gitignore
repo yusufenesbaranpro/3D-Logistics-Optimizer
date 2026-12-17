@@ -10,7 +10,7 @@ venv/
 *.egg-info/
 dist/
 build/
-.streamlit/
+.streamlit/secrets.toml
 *.log
 .DS_Store
 Thumbs.db

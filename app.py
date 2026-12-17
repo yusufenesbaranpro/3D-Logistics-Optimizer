@@ -360,13 +360,28 @@ def validate_items_df(df: pd.DataFrame) -> tuple:
     before = len(df)
     df = df.dropna(subset=['w', 'h', 'd'])
     dropped = before - len(df)
-    
-    df['qty'] = df['qty'].fillna(1).astype(int)
-    
+
+    df['qty'] = df['qty'].fillna(1)
+
+    # Reject non-physical rows: every dimension must be > 0 and qty >= 1
+    bad_dims = (df[['w', 'h', 'd']] <= 0).any(axis=1)
+    bad_qty = df['qty'] < 1
+    invalid = bad_dims | bad_qty
+    rejected = int(invalid.sum())
+    df = df[~invalid].copy()
+    df['qty'] = df['qty'].astype(int)
+
+    if df.empty:
+        return False, (
+            "No valid rows to import. Dimensions must be greater than 0 and quantity at least 1."
+        ), df
+
     msg = f"✅ {len(df)} items ready to import."
     if dropped > 0:
         msg += f" ({dropped} rows skipped due to invalid data)"
-    
+    if rejected > 0:
+        msg += f" ({rejected} rows rejected: dimensions must be > 0 and quantity ≥ 1)"
+
     return True, msg, df
 
 
@@ -383,11 +398,21 @@ def validate_bins_df(df: pd.DataFrame) -> tuple:
     before = len(df)
     df = df.dropna(subset=['w', 'h', 'd'])
     dropped = before - len(df)
-    
+
+    # Reject containers with a zero or negative dimension
+    invalid = (df[['w', 'h', 'd']] <= 0).any(axis=1)
+    rejected = int(invalid.sum())
+    df = df[~invalid].copy()
+
+    if df.empty:
+        return False, "No valid rows to import. Container dimensions must be greater than 0.", df
+
     msg = f"✅ {len(df)} containers ready to import."
     if dropped > 0:
         msg += f" ({dropped} rows skipped due to invalid data)"
-    
+    if rejected > 0:
+        msg += f" ({rejected} rows rejected: dimensions must be > 0)"
+
     return True, msg, df
 
 
@@ -451,6 +476,8 @@ with st.sidebar:
     if st.button("🗑️ Clear All", use_container_width=True):
         st.session_state.cargo_items = []
         st.session_state.bins = []
+        st.session_state.pop('pack_result', None)
+        st.session_state.pop('pack_signature', None)
         st.rerun()
 
 
@@ -585,29 +612,45 @@ with col_left:
 
     pack_btn = st.button("🚀 RUN OPTIMIZATION", use_container_width=True)
 
+def current_inputs_signature():
+    """Snapshot of everything that affects packing, to detect stale results."""
+    # The sidebar's default bin only matters when no custom bins exist
+    default_bin = None if st.session_state.bins else (bin_w, bin_h, bin_d)
+    return repr((st.session_state.cargo_items, st.session_state.bins, default_bin))
+
+
+def run_packing():
+    packer = Packer()
+    
+    if not st.session_state.bins:
+        for i in range(5):
+            packer.add_bin(Bin(f"Bin {i+1}", bin_w, bin_h, bin_d))
+    else:
+        for i, b in enumerate(st.session_state.bins):
+            packer.add_bin(Bin(f"Bin {i+1}", b['w'], b['h'], b['d']))
+
+    # Add Items
+    for item in st.session_state.cargo_items:
+        for _ in range(int(item['qty'])):
+            packer.add_item(Item(item['name'], item['w'], item['h'], item['d']))
+    
+    packer.pack(bigger_first=True)
+    return packer
+
+
 with col_right:
     if pack_btn:
-        packer = Packer()
-        
-        bin_sources = st.session_state.bins if st.session_state.bins else [{"w": bin_w, "h": bin_h, "d": bin_d}]
-        
-        if not st.session_state.bins:
-             for i in range(5):
-                 packer.add_bin(Bin(f"Bin {i+1}", bin_w, bin_h, bin_d))
-        else:
-             for i, b in enumerate(st.session_state.bins):
-                 packer.add_bin(Bin(f"Bin {i+1}", b['w'], b['h'], b['d']))
+        with st.spinner("Packing items…"):
+            st.session_state.pack_result = run_packing()
+            st.session_state.pack_signature = current_inputs_signature()
 
-        # Add Items
-        for item in st.session_state.cargo_items:
-            for _ in range(item['qty']):
-                packer.add_item(Item(item['name'], item['w'], item['h'], item['d']))
-        
-        # Pack
-        packer.pack(bigger_first=True)
-        
+    packer = st.session_state.get('pack_result')
+    if packer is not None:
         # Display Results
         st.subheader("📊 Packing Results")
+        
+        if st.session_state.get('pack_signature') != current_inputs_signature():
+            st.warning("Inputs have changed since this result was computed. Click RUN OPTIMIZATION to update it.")
         
         # Display Unfitted Items globally
         if packer.unfit_items:
@@ -635,7 +678,9 @@ with col_right:
                     # Visualization
                     if len(bin_obj.items) > 0:
                         fig = visualize_bin(bin_obj)
-                        st.plotly_chart(fig, use_container_width=True)
+                        # A unique key is required: bins with identical contents
+                        # would otherwise get the same auto-generated element ID.
+                        st.plotly_chart(fig, width="stretch", key=f"bin_chart_{i}")
                     else:
                         st.info("Bin is empty.")
     else:
